@@ -3,12 +3,28 @@
 Tutorials on atomic force microscopy (AFM) images of DNA. Each tutorial lives
 in its own folder with its notebook, helper scripts and trained networks;
 data shared by several tutorials (noise files, real example images and scans,
-real test data) is in [`common-assets/`](common-assets).
+real test data) is in [`common-assets/`](common-assets), and code shared by
+several tutorials (simulation, diffusion, segmentation and TopoStats) is in
+[`common-helpers/`](common-helpers).
 
 | Folder | Notebook | Content |
 |---|---|---|
 | [`segmentation/`](segmentation) | [`DNA_simulation_and_segmentation.ipynb`](segmentation/DNA_simulation_and_segmentation.ipynb) | Simulate closed DNA molecules on a substrate as AFM height images, then train or load a U-Net that segments the DNA and its crossings in simulated and real data, including real `.spm` scans analysed with TopoStats. |
 | [`smart-scanning/`](smart-scanning) | [`DNA_simulation_and_spiral_scanning.ipynb`](smart-scanning/notebooks/DNA_simulation_and_spiral_scanning.ipynb) | Generate configurable multi-molecule MD/non-MD frames, train or load the manuscript diffusion/U-Net, and plan spiral-survey scan boxes on simulated scans, Scan 55 or your own SPM/NPY file. |
+| [`data-augmentation/`](data-augmentation) | [`DNA_topband_augmentation.ipynb`](data-augmentation/DNA_topband_augmentation.ipynb) | Simulate training frames, then let a diffusion model complete a real molecule from its top band; accepted single closed molecules are augmentations, traced with TopoStats and compared with the real contour length. |
+
+## Top-band augmentation
+
+The [top-band notebook](data-augmentation/DNA_topband_augmentation.ipynb)
+has two parts. Part 1 simulates 768.4 nm plasmids with or without molecular
+dynamics, resamples them onto rotated 2 nm/px frames, shows the top band of a
+real molecule and of simulated ones, explains the single-closed-molecule
+filter and writes a training dataset. Part 2 loads the article's diffusion
+model (or trains one) through a DeepTrack data pipeline, checks it on
+simulated molecules, then draws augmentations of a real molecule from Scan 55
+or your own SPM/NPY file until a chosen number pass the filter, and measures
+their contour lengths with TopoStats (share within ±100 nm of the real
+molecule). See the [data-augmentation README](data-augmentation/README.md).
 
 ## Spiral smart microscopy
 
@@ -326,6 +342,21 @@ tutorials/dna-imaging/
 │   ├── configs/                         # TopoStats presets
 │   ├── requirements.txt
 │   └── README.md                        # set-up and checkpoint details
+├── smart-scanning/                      # spiral smart-microscopy tutorial
+├── data-augmentation/
+│   ├── DNA_topband_augmentation.ipynb
+│   ├── topband_simulation_helpers.py    # Part 1 functions
+│   ├── topband_learning_helpers.py      # Part 2 functions and dataset class
+│   ├── checkpoints/diffusion/           # the article's top-band model
+│   ├── assets/reference-scenes/         # article validation and test scenes
+│   ├── setup_topband.py                 # Colab/Kaggle set-up
+│   ├── requirements.txt
+│   └── README.md
+├── common-helpers/                      # code shared by the DNA tutorials
+│   ├── dna_simulation_helpers.py        # chains, MD, AFM renderer, noise
+│   ├── dna_diffusion_helpers.py         # diffusion network, sampler, filter
+│   ├── dna_segmentation_helpers.py      # U-Nets and TopoStats connection
+│   └── setup_topostats.py               # TopoStats 2.4.2 for Python 3.10-3.12
 └── common-assets/                       # shared by the DNA tutorials
     ├── noise/                           # blank .spm scan and PSD noise model
     ├── example-images/                  # real molecules shown in section 5

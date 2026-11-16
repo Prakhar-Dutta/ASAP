@@ -1,0 +1,72 @@
+{
+  "description": "Top-band conditional diffusion model of the article (box-free acquisition), trained from scratch for 40,000 steps on 600 simulated 768.4 nm DNA scenes (16 rotations each, targets that pass the single-closed-molecule filter); this is the step with the lowest validation loss. Only the EMA weights are kept; the training checkpoint also held the raw weights and optimiser state.",
+  "step": 39000,
+  "validation_loss": 0.028564090095460414,
+  "parameters": 11965058,
+  "source_checkpoint_sha256": "0bbfb82a16d4a2537c332849c67c4d97f0932b9af434bada1349cff77e0b49f6",
+  "file_sha256": "a0283ac550e0038b7c9c95de524e9e75d5d52688de85808d8ccaa4e919a6c12b",
+  "training_protocol": {
+    "bank": "bank_train.npz (target_passes_filter only)",
+    "band_fraction": [
+      0.1,
+      0.9
+    ],
+    "pad_nm": [
+      0,
+      60
+    ],
+    "whole_molecule_in_window": "enforced from step 10000 (redraw up to 12 times)",
+    "centre_jitter_nm": [
+      -10,
+      10
+    ],
+    "height_gain": [
+      0.85,
+      1.05
+    ],
+    "flip": "left-right",
+    "validation": "bank_validation.npz, top 40 % of a square crop-like box (real-data rule)",
+    "lr": 0.0002,
+    "steps": 40000,
+    "ema": 0.999,
+    "batch": 16
+  },
+  "config": {
+    "resolution": 192,
+    "base_channels": 64,
+    "channel_mults": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "time_dim": 128,
+    "sigma_data": 0.5,
+    "sigma_min": 0.002,
+    "sigma_max": 40.0,
+    "rho": 7.0,
+    "log_sigma_mean": -1.2,
+    "log_sigma_std": 1.2,
+    "sdf_scale_px": 3.2,
+    "height_scale_nm": 2.5,
+    "box_margin_native_px": 16,
+    "batch_size": 16,
+    "train_steps": 8000,
+    "regression_steps": 8000,
+    "learning_rate": 0.0002,
+    "seed": 260918,
+    "sample_steps": 24,
+    "test_samples": 16,
+    "calibration_samples": 16,
+    "gaps": [
+      0.2,
+      0.4,
+      0.6,
+      0.8
+    ],
+    "layouts": [
+      "two_anchors",
+      "three_gaps"
+    ]
+  }
+}

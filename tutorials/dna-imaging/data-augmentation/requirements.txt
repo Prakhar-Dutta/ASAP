@@ -1,0 +1,18 @@
+# Top-band augmentation tutorial (Python 3.10-3.12).
+# Install PyTorch first with the build that matches your GPU/CUDA
+# (https://pytorch.org), then: pip install -r requirements.txt
+# MD pathway: pip install openmm (on Colab the set-up cell installs the
+# CUDA build). Contour lengths of real data: TopoStats 2.4.2, via
+#   python ../common-helpers/setup_topostats.py
+numpy>=1.26,<2.3
+scipy>=1.11
+matplotlib>=3.8
+scikit-image>=0.22
+pandas>=2.0
+pillow>=10
+pyyaml>=6
+psutil>=5.9
+joblib>=1.3
+ipython>=8
+torch>=2.3
+deeptrack==2.0.1

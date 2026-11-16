@@ -95,6 +95,10 @@ DNA imaging notebooks:
 * [**Smart microscopy with a spiral survey**](tutorials/dna-imaging/smart-scanning/notebooks/DNA_simulation_and_spiral_scanning.ipynb)
   (MD/non-MD frames, diffusion or deterministic U-Net, training and real-data scan planning;
   see its [README](tutorials/dna-imaging/smart-scanning/README.md))
+* [**Top-band augmentation of AFM images of DNA**](tutorials/dna-imaging/data-augmentation/DNA_topband_augmentation.ipynb)
+  (training frames from simulated molecules, a diffusion model that completes a real molecule
+  from its top band, and TopoStats contour lengths of the augmentations; see its
+  [README](tutorials/dna-imaging/data-augmentation/README.md))
 
 ## AFM data quality control
 
@@ -156,6 +160,15 @@ ASAP/
 │   │   │   ├── assets/             (original reference fields and predictions)
 │   │   │   ├── setup_spiral.py
 │   │   │   └── README.md
+│   │   ├── data-augmentation/
+│   │   │   ├── DNA_topband_augmentation.ipynb
+│   │   │   ├── topband_simulation_helpers.py
+│   │   │   ├── topband_learning_helpers.py
+│   │   │   ├── checkpoints/diffusion/  (the article's top-band model)
+│   │   │   ├── assets/reference-scenes/
+│   │   │   ├── setup_topband.py
+│   │   │   └── README.md
+│   │   ├── common-helpers/         (simulation, diffusion, segmentation/TopoStats code)
 │   │   └── common-assets/
 │   │       ├── noise/              (blank .spm scan, PSD noise model)
 │   │       ├── example-images/

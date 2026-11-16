@@ -1,0 +1,7 @@
+# Created by running the notebook
+topband_dataset_*/
+topostats_output/
+checkpoints/user_runs/
+.topostats-build/
+__pycache__/
+*.part
