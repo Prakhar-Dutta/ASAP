@@ -3,7 +3,8 @@
 The top-band model sees only the top part (the *top band*) of a DNA
 molecule, as if the AFM had scanned only those rows, and draws the rest
 of the molecule. Its training data are simulated molecules on rotated
-frames at 2 nm per pixel, from which the band is cut while training.
+frames at the model's pixel size (the article's: 2 nm per pixel), from
+which the band is cut while training.
 This module builds those frames and the dataset; the chain generator,
 MD force field, AFM renderer and noise come from
 ``../common-helpers/dna_simulation_helpers.py`` and the molecule filter
@@ -11,7 +12,8 @@ from ``../common-helpers/dna_diffusion_helpers.py``.
 
 Array convention: images are shown with ``origin="lower"``, so the top
 of a molecule is its highest row index. A canvas is ``CANVAS_PX`` x
-``CANVAS_PX`` pixels (384 nm); its top edge is the top of the band.
+``CANVAS_PX`` pixels (article: 192 px at 2 nm, 384 nm); its top edge is
+the top of the band. The grid is set with :func:`configure_frames`.
 
 Key Features
 ------------
@@ -25,10 +27,12 @@ Key Features
 
 - **Frames and dataset**
 
-    Every simulated scene is resampled onto rotated 368 x 368 pixel
-    frames at 2 nm per pixel, with the DNA mask widened to the ~7 nm of
-    real TopoStats masks, and each frame's target is checked with the
-    molecule filter.
+    Every simulated scene is resampled onto rotated frames at the
+    model's pixel size (article: 368 x 368 pixels at 2 nm), with the DNA
+    mask widened to the ~7 nm of real TopoStats masks, and each frame's
+    target is checked with the molecule filter. For figures, frame
+    pixels beyond the scan are filled with tiles of the scan's own
+    background; the model's inputs are those of the article.
 
 - **Real DNA**
 
@@ -38,6 +42,10 @@ Key Features
 Module Structure
 ----------------
 Functions:
+
+- `configure_frames(nm_per_pixel, canvas_px, fill_outside) -> dict`
+
+    Model grid and the treatment of pixels beyond the scan.
 
 - `filter_settings(max_molecules, allow_broken_ends) -> dict`
 
@@ -51,9 +59,10 @@ Functions:
 - `widen_mask(dna, nm_per_pixel, widen_nm)`,
   `molecule_centre(mask)`,
   `sample_frame(height, masks, nm_per_pixel, theta, centre, mode)`,
+  `fill_outside_scan(height, inscene, exclude, seed)`,
   `scene_frame(scene, theta)`, `rotation_angles(split, index, ...)`
 
-    Rotated 2 nm/px frames.
+    Rotated frames on the model grid.
 
 - `crop_band(dna, fraction)`, `extract_canvas(frame, top_pad_px,
   band_px, centre_jitter)`, `evaluation_case(frame, fraction)`,
@@ -82,11 +91,17 @@ Attributes:
 
 - `FRAME_NM_PER_PIXEL`: float
 
-    Pixel size of frames and canvases (2 nm).
+    Pixel size of frames and canvases (article: 2 nm).
 
 - `FRAME_PX`, `CANVAS_PX`: int
 
-    Frame side (368 px, 736 nm) and model canvas side (192 px, 384 nm).
+    Frame side (article: 368 px, 736 nm) and model canvas side
+    (article: 192 px, 384 nm).
+
+- `FILL_OUTSIDE_SCAN`: bool
+
+    Show the scan's own background beyond its edge in figures (default);
+    the model's inputs never change.
 
 - `TRAIN_BAND_PERCENT`, `EVAL_BAND_PERCENT`
 
@@ -125,9 +140,13 @@ if str(_COMMON) not in sys.path:
 import dna_diffusion_helpers as diff  # noqa: E402
 import dna_simulation_helpers as sim  # noqa: E402
 
-FRAME_NM_PER_PIXEL = 2.0
+ARTICLE_NM_PER_PIXEL = 2.0
+ARTICLE_CANVAS_PX = 192
+FRAME_TO_CANVAS = 368 / 192  # frame side / canvas side (article)
+FRAME_NM_PER_PIXEL = ARTICLE_NM_PER_PIXEL
 FRAME_PX = 368
-CANVAS_PX = 192
+CANVAS_PX = ARTICLE_CANVAS_PX
+FILL_OUTSIDE_SCAN = True
 MASK_WIDEN_NM = 1.2
 CROP_PAD_NM = 12.0
 TRAIN_BAND_PERCENT = (10.0, 90.0)
@@ -138,9 +157,90 @@ TOPOSTATS_CROP_PADDING_PX = 10
 BandSpec = float | list[float] | tuple[float, float] | None
 
 
-# ────────────────────────────────────────────────────────────────────────────
+def configure_frames(
+    nm_per_pixel: float = ARTICLE_NM_PER_PIXEL,
+    canvas_px: int = ARTICLE_CANVAS_PX,
+    fill_outside: bool = True,
+) -> dict[str, Any]:
+    """Set the model grid and how pixels beyond the scan are shown.
+
+    Frames, canvases, the molecule filter and the TopoStats tracing of
+    Part 2 all work on this grid. The article's model was trained at
+    2 nm per pixel on a 192 px canvas (384 nm); other values need a new
+    model, and the molecule filter's pixel-based settings were tuned at
+    2 nm per pixel. The frame side keeps the article's ratio to the
+    canvas (368 / 192).
+
+    Parameters
+    ----------
+    nm_per_pixel: float, optional
+        Pixel size of frames and canvases in nm. Defaults to 2.0.
+    canvas_px: int, optional
+        Side of the model canvas in pixels. Defaults to 192.
+    fill_outside: bool, optional
+        Show frame pixels beyond the scan filled with tiles of the
+        scan's own background in figures (`True`) or empty (`False`).
+        The model's inputs, the masks and the traced images are those
+        of the article either way. Defaults to `True`.
+
+    Returns
+    -------
+    dict[str, Any]
+        The applied grid: ``nm_per_pixel``, ``canvas_px``, ``frame_px``,
+        ``canvas_nm`` and ``fill_outside``.
+
+    Raises
+    ------
+    ValueError
+        If the pixel size is not positive or the canvas is smaller than
+        32 pixels.
+
+    Examples
+    --------
+    >>> import topband_simulation_helpers as tb
+
+    >>> tb.configure_frames()["frame_px"]
+    368
+    >>> grid = tb.configure_frames(1.0, 384)
+    Model grid 1 nm/px x 384 px differs from the article model's
+    (2 nm/px x 192 px): train a new model.
+    >>> grid["frame_px"], grid["canvas_nm"]
+    (736, 384.0)
+    >>> _ = tb.configure_frames()
+
+    """
+
+    global FRAME_NM_PER_PIXEL, CANVAS_PX, FRAME_PX, FILL_OUTSIDE_SCAN
+    if float(nm_per_pixel) <= 0:
+        raise ValueError("nm_per_pixel must be positive")
+    if int(canvas_px) < 32:
+        raise ValueError("canvas_px must be at least 32")
+    FRAME_NM_PER_PIXEL = float(nm_per_pixel)
+    CANVAS_PX = int(canvas_px)
+    FRAME_PX = 2 * int(np.ceil(CANVAS_PX * FRAME_TO_CANVAS / 2))
+    FILL_OUTSIDE_SCAN = bool(fill_outside)
+    if (FRAME_NM_PER_PIXEL, CANVAS_PX) != (
+        ARTICLE_NM_PER_PIXEL,
+        ARTICLE_CANVAS_PX,
+    ):
+        print(
+            f"Model grid {FRAME_NM_PER_PIXEL:g} nm/px x {CANVAS_PX} px "
+            f"differs from the article model's\n({ARTICLE_NM_PER_PIXEL:g} "
+            f"nm/px x {ARTICLE_CANVAS_PX} px): train a new model."
+        )
+    return dict(
+        nm_per_pixel=FRAME_NM_PER_PIXEL,
+        canvas_px=CANVAS_PX,
+        frame_px=FRAME_PX,
+        canvas_nm=CANVAS_PX * FRAME_NM_PER_PIXEL,
+        fill_outside=FILL_OUTSIDE_SCAN,
+    )
+
+
+
+# ----------------------------------------------------------------------------
 # Settings
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def filter_settings(
@@ -271,9 +371,9 @@ def draw_band_fraction(
     return round(value / 100.0, 10)
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Frames
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def widen_mask(
@@ -358,7 +458,7 @@ def sample_frame(
     centre: tuple[float, float],
     mode: Literal["constant", "nearest"] = "constant",
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray]:
-    """Resample a scene onto a rotated frame at 2 nm per pixel.
+    """Resample a scene onto a rotated frame on the model grid.
 
     The frame is ``FRAME_PX`` x ``FRAME_PX`` pixels centred on
     ``centre`` (native pixels) and rotated by ``theta``. Heights are
@@ -438,11 +538,131 @@ def sample_frame(
     return frame.astype(np.float32), out, inscene
 
 
+def fill_outside_scan(
+    height: np.ndarray,
+    inscene: np.ndarray,
+    exclude: np.ndarray,
+    seed: int | list[int],
+    tile_nm: float = 96.0,
+    margin_nm: float = 6.0,
+) -> np.ndarray:
+    """Fill frame pixels beyond the scan with tiles of its background.
+
+    Square tiles of about ``tile_nm`` are cut at random from the scan's
+    own background (pixels inside the scan at least ``margin_nm`` from
+    ``exclude``, such as DNA and other grains), turned by a random
+    multiple of 90 degrees, flipped at random and shifted to zero mean.
+    They are laid on a grid with half-tile overlap and cross-faded with
+    sine windows whose squares sum to one, so the noise amplitude is
+    kept and no tile edges show; the background's mean height is added
+    back. Pixels inside the scan are unchanged.
+
+    Parameters
+    ----------
+    height: np.ndarray
+        Frame heights in nm.
+    inscene: np.ndarray
+        `True` where the frame lies inside the scan.
+    exclude: np.ndarray
+        Pixels whose surroundings are not background (DNA, other grains).
+    seed: int | list[int]
+        Seed of the tile choice.
+    tile_nm: float, optional
+        Tile side in nm. Defaults to 96.0.
+    margin_nm: float, optional
+        Distance kept from ``exclude`` in nm. Defaults to 6.0.
+
+    Returns
+    -------
+    np.ndarray
+        The filled heights (float32).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import topband_simulation_helpers as tb
+
+    >>> rng = np.random.default_rng(0)
+    >>> h = rng.normal(0.0, 0.1, (150, 150)).astype(np.float32)
+    >>> inside = np.zeros((150, 150), bool)
+    >>> inside[:, :90] = True
+    >>> h[~inside] = 0.0
+    >>> filled = tb.fill_outside_scan(h, inside, np.zeros_like(inside), 1)
+    >>> bool(np.all(filled[:, :90] == h[:, :90]))
+    True
+    >>> round(float(filled[:, 90:].std()), 2)
+    0.1
+
+    """
+
+    out = np.asarray(height, np.float32).copy()
+    inside = np.asarray(inscene, bool)
+    outside = ~inside
+    if not outside.any() or inside.sum() < 16:
+        return out
+    source = out.copy()
+    blocked = np.asarray(exclude, bool)
+    if blocked.any():
+        margin = max(1, int(np.ceil(margin_nm / FRAME_NM_PER_PIXEL)))
+        blocked = ndi.binary_dilation(blocked, iterations=margin)
+    background = inside & ~blocked
+    if background.sum() < 16:
+        background = inside
+    mean = float(source[background].mean())
+    rng = np.random.default_rng(seed)
+    tile = 2 * max(2, int(round(tile_nm / FRAME_NM_PER_PIXEL / 2)))
+    table = np.pad(
+        np.cumsum(np.cumsum(background, 0), 1), ((1, 0), (1, 0))
+    )
+    origins = np.zeros((0, 2), int)
+    while tile >= 4:
+        counts = (
+            table[tile:, tile:]
+            - table[:-tile, tile:]
+            - table[tile:, :-tile]
+            + table[:-tile, :-tile]
+        )
+        origins = np.argwhere(counts == tile * tile)
+        if len(origins):
+            break
+        tile = 2 * (tile // 4)
+    if not len(origins):
+        out[outside] = rng.choice(source[background], int(outside.sum()))
+        return out
+    half = tile // 2
+    ramp = np.sin(np.pi * (np.arange(tile) + 0.5) / tile)
+    window = np.outer(ramp, ramp)
+    rows, cols = out.shape
+    field = np.zeros((rows + 2 * tile, cols + 2 * tile), np.float32)
+    needed = np.pad(outside, tile)
+    for r in range(0, rows + tile, half):
+        for c in range(0, cols + tile, half):
+            if not needed[r : r + tile, c : c + tile].any():
+                continue
+            y, x = origins[rng.integers(len(origins))]
+            patch = np.rot90(
+                source[y : y + tile, x : x + tile], int(rng.integers(4))
+            )
+            if rng.random() < 0.5:
+                patch = patch[:, ::-1]
+            field[r : r + tile, c : c + tile] += window * (
+                patch - patch.mean()
+            )
+    field = field[tile : tile + rows, tile : tile + cols] + mean
+    out[outside] = field[outside]
+    return out
+
+
 def scene_frame(scene: dict[str, Any], theta: float) -> dict[str, Any]:
     """Frame of a simulated scene at one rotation.
 
     The DNA mask is widened with :func:`widen_mask`, and the frame is
-    centred on the molecule's bounding box.
+    centred on the molecule's bounding box. Pixels beyond the simulated
+    scan are flagged in ``inscene`` (the model's input, as in the
+    article). With ``FILL_OUTSIDE_SCAN`` (the default) the frame also
+    holds ``display``: the heights with those pixels filled with tiles
+    of the scene's own background (:func:`fill_outside_scan`), for
+    figures.
 
     Parameters
     ----------
@@ -454,8 +674,9 @@ def scene_frame(scene: dict[str, Any], theta: float) -> dict[str, Any]:
     Returns
     -------
     dict[str, Any]
-        ``height`` (float32), ``dna`` and ``inscene`` (bool), all
-        ``FRAME_PX`` x ``FRAME_PX``.
+        ``height`` (float32), ``dna`` and ``inscene`` (bool), and
+        ``display`` (float32) when filled, all ``FRAME_PX`` x
+        ``FRAME_PX``.
 
     Examples
     --------
@@ -466,8 +687,8 @@ def scene_frame(scene: dict[str, Any], theta: float) -> dict[str, Any]:
     >>> dna[40:60, 45:55] = True
     >>> scene = dict(height=dna * 2.0, dna=dna, nm_per_pixel=1.0)
     >>> frame = tb.scene_frame(scene, 0.0)
-    >>> sorted(frame), frame["dna"].shape
-    (['dna', 'height', 'inscene'], (368, 368))
+    >>> sorted(frame), frame["dna"].shape, bool(frame["inscene"].all())
+    (['display', 'dna', 'height', 'inscene'], (368, 368), False)
 
     """
 
@@ -477,7 +698,11 @@ def scene_frame(scene: dict[str, Any], theta: float) -> dict[str, Any]:
     height, (dna,), inscene = sample_frame(
         np.asarray(scene["height"], np.float32), [wide], px, theta, centre
     )
-    return dict(height=height, dna=dna, inscene=inscene)
+    frame = dict(height=height, dna=dna, inscene=inscene)
+    if FILL_OUTSIDE_SCAN and not inscene.all():
+        seed = [int(scene.get("seed", 0)), int(round(float(theta) * 1e4))]
+        frame["display"] = fill_outside_scan(height, inscene, dna, seed)
+    return frame
 
 
 def rotation_angles(
@@ -526,9 +751,9 @@ def rotation_angles(
     return phase + 2 * np.pi * np.arange(n_rotations) / n_rotations
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Band geometry
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def crop_band(
@@ -635,12 +860,15 @@ def extract_canvas(
     covers ``band_px`` rows downwards, across the whole canvas width.
     The canvas top is the band top; its centre is the midpoint of the
     molecule's columns seen inside the band (plus ``centre_jitter``
-    pixels). No crop edge or molecule bottom enters the canvas.
+    pixels). No crop edge or molecule bottom enters the canvas. The
+    frame's ``display`` heights (if any) are cut the same way, for
+    figures.
 
     Parameters
     ----------
     frame: dict[str, Any]
-        Frame with ``height``, ``dna`` and ``inscene``.
+        Frame with ``height``, ``dna``, ``inscene`` and optionally
+        ``display``.
     top_pad_px: int
         Empty rows above the molecule inside the band.
     band_px: int
@@ -651,9 +879,10 @@ def extract_canvas(
     Returns
     -------
     dict[str, Any]
-        ``height_nm``, ``dna``, ``inscene`` and ``observed`` canvases,
-        the canvas origin ``r0``, ``c0`` in frame pixels, and
-        ``band_rows``.
+        ``height_nm``, ``display_nm`` (``height_nm`` with the fill
+        beyond the scan, or a copy), ``dna``, ``inscene`` and
+        ``observed`` canvases, the canvas origin ``r0``, ``c0`` in frame
+        pixels, and ``band_rows``.
 
     Examples
     --------
@@ -680,12 +909,19 @@ def extract_canvas(
     height = _window(np.asarray(frame["height"], np.float32), r0, c0, 0.0)
     mask = _window(dna, r0, c0, False)
     inscene = _window(np.asarray(frame["inscene"]), r0, c0, False)
+    display = _window(
+        np.asarray(frame.get("display", frame["height"]), np.float32),
+        r0,
+        c0,
+        0.0,
+    )
     band_rows = min(max(int(band_px), 2), CANVAS_PX)
     observed = np.zeros((CANVAS_PX, CANVAS_PX), bool)
     observed[CANVAS_PX - band_rows :] = True
     observed &= inscene
     return dict(
         height_nm=height,
+        display_nm=display,
         dna=mask & inscene,
         inscene=inscene,
         observed=observed,
@@ -762,9 +998,9 @@ def whole_molecule_inside(
     return int(case["dna"].sum()) == int(np.asarray(frame["dna"]).sum())
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Dataset
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def generate_scene(
@@ -1240,9 +1476,9 @@ def load_manifest(path: str | Path) -> pd.DataFrame:
     return table
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Real scans
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def load_real_scan(path: str | Path) -> dict[str, Any]:
@@ -1372,10 +1608,13 @@ def real_frame(
     """Frame of one real grain and its crop geometry.
 
     The scan is resampled at 0 degrees onto a frame centred on the
-    grain (heights beyond the scan edge read as the edge value, then
-    flagged). The geometry gives the band rule of the article's real
-    data: the band starts at the top edge of the grain's TopoStats crop
-    and covers a share of the crop height.
+    grain; pixels beyond the scan edge are flagged in ``inscene``, as
+    in the article. With ``FILL_OUTSIDE_SCAN`` (the default) the frame
+    also holds ``display``: the heights with those pixels filled with
+    tiles of the scan's own background, for figures. The geometry gives
+    the band rule of the article's real data: the band starts at the
+    top edge of the grain's TopoStats crop and covers a share of the
+    crop height.
 
     Parameters
     ----------
@@ -1388,8 +1627,9 @@ def real_frame(
     -------
     tuple[dict[str, Any], dict[str, Any]]
         The frame (``height``, ``dna``, ``inscene``, ``other``: other
-        grains) and the geometry (``top_pad_px``, ``crop_height_px``,
-        ``crop_height_nm``, ``edge``, ``grain``, ``scan``).
+        grains, and ``display`` when filled) and the geometry
+        (``top_pad_px``, ``crop_height_px``, ``crop_height_nm``,
+        ``edge``, ``grain``, ``scan``).
 
     Raises
     ------
@@ -1433,6 +1673,10 @@ def real_frame(
         scan=scan["name"],
     )
     frame = dict(height=height, dna=dna, inscene=inscene, other=other_f)
+    if FILL_OUTSIDE_SCAN and not inscene.all():
+        frame["display"] = fill_outside_scan(
+            height, inscene, dna | other_f, grain
+        )
     return frame, geometry
 
 
@@ -1477,9 +1721,9 @@ def real_case(
     return case
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Figures
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def plot_band_pair(
@@ -1523,9 +1767,9 @@ def plot_band_pair(
     if axes is None:
         _, axes = plt.subplots(1, 2, figsize=(8, 4))
     extent = (0, CANVAS_PX * FRAME_NM_PER_PIXEL) * 2
-    height = case["height_nm"]
+    height = case.get("display_nm", case["height_nm"])
     shown = np.where(case["observed"], height, np.nan)
-    hidden = np.where(case["inscene"] & ~case["observed"], 1.0, np.nan)
+    hidden = np.where(~case["observed"], 1.0, np.nan)
     band_edge = (CANVAS_PX - case["band_rows"]) * FRAME_NM_PER_PIXEL
     axes[0].imshow(
         height,

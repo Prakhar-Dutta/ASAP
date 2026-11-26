@@ -9,11 +9,13 @@ kept as augmentations of the real molecule, and TopoStats measures their
 contour lengths against the real one.
 
 * **Part 1 — training data:** simulate 768.4 nm plasmids (with or without
-  molecular dynamics), resample them onto rotated 2 nm/px frames, check
-  every frame with the single-closed-molecule filter and write a dataset.
-* **Part 2 — augmentation:** load the article's model (or train one),
-  check it on simulated molecules, then augment a molecule of a real scan
-  and trace the augmentations with TopoStats.
+  molecular dynamics), resample them onto rotated frames on the model grid
+  (2 nm/px for the article's model), check every frame with the
+  single-closed-molecule filter and write a dataset.
+* **Part 2 — augmentation:** load the article's model (or train one with a
+  Deeplay `Trainer`, fed by DeepTrack pipelines), check it on simulated
+  molecules, then augment a molecule of a real scan and trace the
+  augmentations with TopoStats.
 
 ## Contents
 
@@ -21,7 +23,7 @@ contour lengths against the real one.
 |---|---|
 | `DNA_topband_augmentation.ipynb` | the notebook |
 | `topband_simulation_helpers.py` | Part 1 functions: bands, frames, dataset, real grains, figures |
-| `topband_learning_helpers.py` | Part 2 functions and the DeepTrack dataset class: training, validation, sampling, real data, contour lengths |
+| `topband_learning_helpers.py` | Part 2 functions and the Deeplay training application: DeepTrack pipeline, training, validation, sampling, real data, contour lengths |
 | `checkpoints/diffusion/topband_ema.pt` | the article's model (EMA weights only, step 39,000 of 40,000) |
 | `checkpoints/diffusion/training_history.json`, `provenance.json` | its training curves and what it is |
 | `assets/reference-scenes/` | 12 validation and 4 test scenes of the article's simulated data |
@@ -81,3 +83,9 @@ within ±100 nm of the real molecule's TopoStats contour length.
 * Choose molecules whose crop does not touch the scan border and that
   have no other DNA in their top band; otherwise no single-molecule draw
   can pass the filter.
+* The model grid (`MODEL_NM_PER_PIXEL`, `CANVAS_PX`, section 1.2) defaults
+  to the article model's 2 nm per pixel and 192 pixels; other values need
+  a newly trained model.
+* As in the article, the model sees only pixels inside the scan. In the
+  figures, canvas pixels beyond a scan's edge show tiles of the scan's
+  own background (`FILL_OUTSIDE_SCAN = True`); this changes no result.

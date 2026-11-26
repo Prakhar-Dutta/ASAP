@@ -18,14 +18,16 @@ Key Features
 - **DeepTrack data loading**
 
     Manifest rows (scene file and rotation) form a DeepTrack source; the
-    pipeline builds the frame, cuts a band and returns model tensors only
-    when a sample is requested.
+    pipeline builds the frame, cuts a band and returns model arrays only
+    when a sample is requested (``dt.pytorch.Dataset`` and
+    ``dl.DataLoader`` batch them).
 
-- **Training as in the article**
+- **Training with Deeplay, as in the article**
 
-    EDM loss, AdamW with warm-up and cosine decay, gradient clipping,
-    exponential moving average (EMA) of the weights, validation loss and
-    filter acceptance during training.
+    A Deeplay application run by ``dl.Trainer``: EDM loss, AdamW with
+    warm-up and cosine decay, gradient clipping, exponential moving
+    average (EMA) of the weights, validation loss and filter acceptance
+    during training.
 
 - **Augmentation of real molecules**
 
@@ -37,8 +39,8 @@ Module Structure
 ----------------
 Classes:
 
-- `TopBandDataset`: DeepTrack source and lazy pipeline as a PyTorch
-  dataset.
+- `TopBandDiffusion`: Deeplay application that trains and validates the
+  network (EDM loss, EMA, checkpoints).
 
 Functions:
 
@@ -49,17 +51,18 @@ Functions:
 - `to_model(case, height_gain)`, `case_tensors(cases, device, gains)`,
   `training_case(frame, band_percent, rng, settings)`,
   `manifest_records(manifest, split, passing_only)`,
+  `build_pipeline(source, training, band_percent, ...)`,
   `evaluation_cases(records)`, `plot_samples(training, validation)`
 
     Model inputs and data.
 
 - `load_model(path, device)`, `build_model(config)`,
+  `checkpoint_config(config, info)`, `lightning_precision(dtype)`,
+  `resume_checkpoint(run_dir)`,
   `learning_rate(step, total, base, warmup)`,
-  `validation_loss(model, loader, config, device)`,
-  `train_model(model, train_loader, val_loader, ...)`,
   `plot_history(history, title)`
 
-    Training and curves.
+    Network, training and curves.
 
 - `draw_configurations(model, case, config, ...)`,
   `draw_until_accepted(model, case, config, ...)`,
@@ -113,7 +116,7 @@ import sys
 import time
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -129,12 +132,32 @@ try:
 except ImportError:
     pass
 
+# Deeplay (and with it Lightning) must be imported before DeepTrack: Lightning
+# inspects every loaded module, and DeepTrack's lazy modules fail that check.
+# Its import also logs that Triton is missing (Windows) and asks tqdm for
+# notebook widgets; neither matters here.
+logging.getLogger("torch.utils.flop_counter").setLevel(logging.ERROR)
+warnings.filterwarnings("ignore", message="IProgress not found")
+import deeplay as dl  # noqa: E402
+
+# Lightning notices that do not apply here: the data are built in the main
+# process (DeepTrack pipelines), the EMA copy is in evaluation mode on
+# purpose, and a CPU run may be chosen although a GPU exists.
+for _message in (
+    ".*does not have many workers.*",
+    ".*module\(s\) in eval mode.*",
+    "GPU available but not used.*",
+    ".*isinstance\(treespec, LeafSpec\).*",
+):
+    warnings.filterwarnings("ignore", message=_message)
+
 # DeepTrack warns that TensorFlow is installed (Colab has it) and pint, which
 # it loads, logs a unit redefinition; neither matters here.
 logging.getLogger("pint.util").setLevel(logging.ERROR)
 with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message="TensorFlow is detected")
     import deeptrack as dt
+    import deeptrack.pytorch  # noqa: F401  (dt.pytorch.Dataset)
 
 _COMMON = Path(__file__).resolve().parents[1] / "common-helpers"
 for _folder in (_COMMON, Path(__file__).resolve().parent):
@@ -145,8 +168,6 @@ import dna_diffusion_helpers as diff  # noqa: E402
 import dna_segmentation_helpers as seg  # noqa: E402
 import topband_simulation_helpers as tbsim  # noqa: E402
 
-S = tbsim.CANVAS_PX
-PX = tbsim.FRAME_NM_PER_PIXEL
 
 
 def _default_style(function: Any) -> Any:
@@ -177,7 +198,8 @@ def _default_style(function: Any) -> Any:
 
 MODEL_DEFAULTS = dict(
     diff.DIFFUSION_CONFIG,
-    resolution=192,
+    nm_per_pixel=tbsim.ARTICLE_NM_PER_PIXEL,
+    resolution=tbsim.ARTICLE_CANVAS_PX,
     base_channels=64,
     batch_size=16,
     sdf_scale_px=3.2,
@@ -192,8 +214,8 @@ TRAINING_DEFAULTS = dict(
     warmup_steps=1000,
     ema_decay=0.999,
     grad_clip=1.0,
-    top_pad_px=(0, 30),
-    centre_jitter_px=(-5.0, 5.0),
+    top_pad_nm=(0.0, 60.0),
+    centre_jitter_nm=(-10.0, 10.0),
     height_gain=(0.85, 1.05),
     flip=True,
     whole_molecule_tries=12,
@@ -203,10 +225,26 @@ TRAINING_DEFAULTS = dict(
     probe_draws=8,
 )
 
+# Settings a loaded network keeps from its checkpoint (it was trained with
+# them) and settings of the sampler that the notebook may change.
+NETWORK_KEYS = (
+    "nm_per_pixel",
+    "resolution",
+    "base_channels",
+    "channel_mults",
+    "time_dim",
+    "sigma_data",
+    "log_sigma_mean",
+    "log_sigma_std",
+    "height_scale_nm",
+    "sdf_scale_px",
+)
+SAMPLER_KEYS = ("sample_steps", "sigma_min", "sigma_max", "rho")
 
-# ────────────────────────────────────────────────────────────────────────────
+
+# ----------------------------------------------------------------------------
 # Model inputs
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def device_and_precision() -> tuple[torch.device, torch.dtype | None]:
@@ -406,10 +444,10 @@ def training_case(
 
     The frame is flipped left-right with probability 0.5; the band
     covers a share of the molecule's own height drawn from
-    ``band_percent`` (default 10-90 %), starting 0-30 rows (0-60 nm)
-    above the molecule; the canvas is shifted by up to 5 pixels
-    sideways. Canvases that cut the molecule are redrawn (up to 12
-    times), because a cut molecule is an open target.
+    ``band_percent`` (default 10-90 %), starting ``top_pad_nm`` (0-60
+    nm) above the molecule; the canvas is shifted sideways by up to
+    ``centre_jitter_nm`` (10 nm). Canvases that cut the molecule are
+    redrawn (up to 12 times), because a cut molecule is an open target.
 
     Parameters
     ----------
@@ -442,6 +480,9 @@ def training_case(
     """
 
     s = TRAINING_DEFAULTS if settings is None else settings
+    px = tbsim.FRAME_NM_PER_PIXEL
+    pad_lo, pad_hi = (int(round(v / px)) for v in s["top_pad_nm"])
+    jitter_range = [v / px for v in s["centre_jitter_nm"]]
     h, d, ins = frame["height"], frame["dna"], frame["inscene"]
     if s["flip"] and rng.random() < 0.5:
         h, d, ins = h[:, ::-1], d[:, ::-1], ins[:, ::-1]
@@ -451,12 +492,12 @@ def training_case(
     total = int(d.sum())
     case = None
     for _ in range(int(s["whole_molecule_tries"])):
-        pad = int(rng.integers(s["top_pad_px"][0], s["top_pad_px"][1] + 1))
+        pad = int(rng.integers(pad_lo, pad_hi + 1))
         fraction = tbsim.draw_band_fraction(
             band_percent, rng, tbsim.TRAIN_BAND_PERCENT
         )
         band = max(2, pad + int(round(fraction * molecule_height)))
-        jitter = rng.uniform(*s["centre_jitter_px"])
+        jitter = rng.uniform(*jitter_range)
         case = tbsim.extract_canvas(flipped, pad, band, centre_jitter=jitter)
         if int(case["dna"].sum()) == total:
             return case
@@ -601,21 +642,31 @@ def _load_frame_case(
     )
 
 
-class TopBandDataset(torch.utils.data.Dataset):
-    """Frames of a manifest, loaded lazily through DeepTrack.
+def build_pipeline(
+    source: Any,
+    training: bool = False,
+    band_percent: tbsim.BandSpec = None,
+    settings: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+    seed: int = 260918,
+) -> Any:
+    """Lazy DeepTrack pipeline from manifest rows to model arrays.
 
-    Each manifest row (scene file, rotation and band share) is a sample
-    of a DeepTrack source. The pipeline ``dt.Value(row) >>
-    dt.Lambda(load)`` reads the scene, builds the rotated frame, cuts a
-    band and returns the model's target, condition and true mask only
-    when the sample is requested. Training samples get a new random band
-    every time; evaluation samples use the row's band share by the
-    real-data rule.
+    The pipeline is ``dt.Value(source.samples) >> dt.Lambda(load)``.
+    Evaluated on one row of ``source`` (a ``dt.sources.Source`` of
+    manifest rows), it reads the scene, builds the rotated frame, cuts a
+    band and returns the model's target, condition and true DNA mask,
+    channels last as DeepTrack expects; ``dt.pytorch.Dataset`` moves
+    the channels first. Nothing is loaded until a row is requested.
+    Training rows get a new random band, flip, shift and height gain
+    every time; other rows use the row's band share by the real-data
+    rule.
 
     Parameters
     ----------
-    records: list[dict[str, Any]]
-        Manifest rows (see :func:`manifest_records`).
+    source: Any
+        ``dt.sources.Source(samples=rows)`` with manifest rows (see
+        :func:`manifest_records`).
     training: bool, optional
         Random training canvases. Defaults to `False`.
     band_percent: float | list[float] | tuple[float, float] | None, optional
@@ -627,185 +678,46 @@ class TopBandDataset(torch.utils.data.Dataset):
     seed: int, optional
         Seed of the random draws. Defaults to 260918.
 
-    Attributes
-    ----------
-    records: list[dict[str, Any]]
-        The manifest rows.
-    training: bool
-        Whether canvases are random.
-    source: Any
-        The DeepTrack source.
-    pipeline: Any
-        The DeepTrack pipeline.
-
-    Methods
+    Returns
     -------
-    `__len__() -> int`
-        Number of frames.
-    `__getitem__(index) -> tuple[torch.Tensor, ...]`
-        Target, condition and true mask of one frame.
-    `case(index) -> dict[str, np.ndarray]`
-        The same as arrays.
+    Any
+        The DeepTrack pipeline; ``pipeline(source[i])`` returns the
+        target ``(S, S, 2)``, condition ``(S, S, 4)`` and true mask
+        ``(S, S, 1)`` (float32, S the canvas side).
 
     Examples
     --------
+    >>> import deeptrack as dt
     >>> import topband_simulation_helpers as tbsim
     >>> import topband_learning_helpers as tbl
 
     >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
-    >>> data = tbl.TopBandDataset(tbl.manifest_records(m, "validation"))
-    >>> target, condition, truth = data[0]
-    >>> len(data), tuple(target.shape), tuple(condition.shape)
-    (24, (2, 192, 192), (4, 192, 192))
+    >>> source = dt.sources.Source(samples=tbl.manifest_records(m, "test"))
+    >>> pipeline = tbl.build_pipeline(source)
+    >>> target, condition, truth = pipeline(source[0])
+    >>> target.shape, condition.shape, truth.shape
+    ((192, 192, 2), (192, 192, 4), (192, 192, 1))
+    >>> data = dt.pytorch.Dataset(pipeline, inputs=source)
+    >>> len(data), tuple(data[0][1].shape)
+    (7, (4, 192, 192))
 
     """
 
-    records: list[dict[str, Any]]
-    training: bool
-    source: Any
-    pipeline: Any
+    settings = TRAINING_DEFAULTS if settings is None else settings
+    config = MODEL_DEFAULTS if config is None else config
+    rng = np.random.default_rng(seed)
 
-    def __init__(
-        self: TopBandDataset,
-        records: list[dict[str, Any]],
-        training: bool = False,
-        band_percent: tbsim.BandSpec = None,
-        settings: dict[str, Any] | None = None,
-        config: dict[str, Any] | None = None,
-        seed: int = 260918,
-    ) -> None:
-        """Create the DeepTrack source and pipeline.
-
-        Parameters
-        ----------
-        records: list[dict[str, Any]]
-            Manifest rows.
-        training: bool, optional
-            Random training canvases. Defaults to `False`.
-        band_percent: float | list | tuple | None, optional
-            Training band setting in percent. Defaults to `None`.
-        settings: dict[str, Any] | None, optional
-            Training settings. Defaults to `None`.
-        config: dict[str, Any] | None, optional
-            Model settings. Defaults to `None`.
-        seed: int, optional
-            Seed of the random draws. Defaults to 260918.
-
-        """
-
-        self.records = list(records)
-        self.training = bool(training)
-        self._rng = np.random.default_rng(seed)
-        self._seed = int(seed)
-        self.source = dt.sources.Source(samples=self.records)
-        self.pipeline = dt.Value(self.source.samples) >> dt.Lambda(
-            function=lambda: self._loader(
-                band_percent,
-                TRAINING_DEFAULTS if settings is None else settings,
-                MODEL_DEFAULTS if config is None else config,
-            )
+    def load(row: dict[str, Any]) -> tuple[np.ndarray, ...]:
+        draw_seed = int(rng.integers(1, 2**31 - 1)) if training else seed
+        arrays = _load_frame_case(
+            row, training, band_percent, settings, config, draw_seed
         )
-
-    def _loader(
-        self: TopBandDataset,
-        band_percent: tbsim.BandSpec,
-        settings: dict[str, Any],
-        config: dict[str, Any],
-    ) -> Any:
-        """Function that DeepTrack applies to each source row.
-
-        Parameters
-        ----------
-        band_percent: float | list[float] | tuple[float, float] | None
-            Training band setting.
-        settings: dict[str, Any]
-            Training settings.
-        config: dict[str, Any]
-            Model settings.
-
-        Returns
-        -------
-        Any
-            ``load(row) -> dict[str, np.ndarray]``.
-
-        """
-
-        def load(row: dict[str, Any]) -> dict[str, np.ndarray]:
-            seed = (
-                int(self._rng.integers(1, 2**31 - 1))
-                if self.training
-                else self._seed
-            )
-            return _load_frame_case(
-                row, self.training, band_percent, settings, config, seed
-            )
-
-        return load
-
-    def __len__(self: TopBandDataset) -> int:
-        """Number of frames.
-
-        Returns
-        -------
-        int
-            Number of manifest rows.
-
-        """
-
-        return len(self.records)
-
-    def case(self: TopBandDataset, index: int) -> dict[str, np.ndarray]:
-        """Arrays of one frame.
-
-        Parameters
-        ----------
-        index: int
-            Frame index.
-
-        Returns
-        -------
-        dict[str, np.ndarray]
-            ``target``, ``condition`` and ``truth``.
-
-        Examples
-        --------
-        >>> import topband_simulation_helpers as tbsim
-        >>> import topband_learning_helpers as tbl
-
-        >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
-        >>> data = tbl.TopBandDataset(tbl.manifest_records(m, "test"))
-        >>> sorted(data.case(0))
-        ['condition', 'target', 'truth']
-
-        """
-
-        self.pipeline.update()
-        return self.pipeline(self.source[index % len(self)])
-
-    def __getitem__(
-        self: TopBandDataset,
-        index: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Tensors of one frame.
-
-        Parameters
-        ----------
-        index: int
-            Frame index.
-
-        Returns
-        -------
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-            Target ``(2, S, S)``, condition ``(4, S, S)`` and true mask
-            ``(1, S, S)``.
-
-        """
-
-        sample = self.case(index)
         return tuple(
-            torch.from_numpy(np.ascontiguousarray(sample[key]))
+            np.ascontiguousarray(np.moveaxis(arrays[key], 0, -1))
             for key in ("target", "condition", "truth")
         )
+
+    return dt.Value(source.samples) >> dt.Lambda(function=lambda: load)
 
 
 def evaluation_cases(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -847,8 +759,8 @@ def evaluation_cases(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @_default_style
 def plot_samples(
-    training: TopBandDataset,
-    validation: TopBandDataset,
+    training: Any,
+    validation: Any,
     index: int = 0,
     repeats: int = 3,
 ) -> plt.Figure:
@@ -861,10 +773,10 @@ def plot_samples(
 
     Parameters
     ----------
-    training: TopBandDataset
-        Training dataset (random canvases).
-    validation: TopBandDataset
-        Validation dataset.
+    training: Any
+        Training ``dt.pytorch.Dataset`` (random canvases, ``replace``).
+    validation: Any
+        Validation ``dt.pytorch.Dataset``.
     index: int, optional
         Frame shown. Defaults to 0.
     repeats: int, optional
@@ -877,13 +789,16 @@ def plot_samples(
 
     Examples
     --------
+    >>> import deeptrack as dt
     >>> import topband_simulation_helpers as tbsim
     >>> import topband_learning_helpers as tbl
 
     >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
-    >>> rows = tbl.manifest_records(m, "test")
-    >>> fig = tbl.plot_samples(tbl.TopBandDataset(rows, training=True),
-    ...                        tbl.TopBandDataset(rows), repeats=2)
+    >>> source = dt.sources.Source(samples=tbl.manifest_records(m, "test"))
+    >>> train = dt.pytorch.Dataset(tbl.build_pipeline(source, training=True),
+    ...                            inputs=source, replace=True)
+    >>> valid = dt.pytorch.Dataset(tbl.build_pipeline(source), inputs=source)
+    >>> fig = tbl.plot_samples(train, valid, repeats=2)
     >>> len(fig.axes)
     4
 
@@ -892,7 +807,7 @@ def plot_samples(
     fig, axes = plt.subplots(
         2, repeats, figsize=(3.2 * repeats, 6.4), squeeze=False
     )
-    extent = (0, S * PX) * 2
+    extent = (0, tbsim.CANVAS_PX * tbsim.FRAME_NM_PER_PIXEL) * 2
     for row, (data, label) in enumerate(
         ((training, "Training draw"), (validation, "Validation"))
     ):
@@ -901,8 +816,7 @@ def plot_samples(
             if row == 1 and k > 0:
                 ax.axis("off")
                 continue
-            sample = data.case(index)
-            target, condition = sample["target"], sample["condition"]
+            target, condition, _ = (x.numpy() for x in data[index])
             observed = condition[1] > 0.5
             ax.imshow(
                 target[1] > 0,
@@ -921,7 +835,7 @@ def plot_samples(
                 origin="lower",
                 extent=extent,
             )
-            band_nm = int(observed.any(1).sum()) * PX
+            band_nm = int(observed.any(1).sum()) * tbsim.FRAME_NM_PER_PIXEL
             name = f"{label} {k + 1}" if row == 0 else label
             ax.set_title(f"{name}: band {band_nm:.0f} nm", fontsize=9)
             ax.set_xticks([])
@@ -930,9 +844,9 @@ def plot_samples(
     return fig
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Model, training and curves
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def build_model(config: dict[str, Any] | None = None) -> torch.nn.Module:
@@ -949,19 +863,29 @@ def build_model(config: dict[str, Any] | None = None) -> torch.nn.Module:
     torch.nn.Module
         The untrained network.
 
+    Raises
+    ------
+    ValueError
+        If the canvas size differs from the current model grid
+        (``tbsim.configure_frames``).
+
     Examples
     --------
     >>> import topband_learning_helpers as tbl
 
-    >>> net = tbl.build_model(dict(tbl.MODEL_DEFAULTS, base_channels=8))
-    >>> tbl.diff.count_parameters(net) < 1_000_000
+    >>> small = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> sum(p.numel() for p in tbl.build_model(small).parameters()) < 1e6
     True
 
     """
 
-    return diff.ConditionalUNet(
-        dict(MODEL_DEFAULTS if config is None else config)
-    )
+    config = dict(MODEL_DEFAULTS if config is None else config)
+    if int(config["resolution"]) != tbsim.CANVAS_PX:
+        raise ValueError(
+            f"resolution {config['resolution']} differs from the canvas "
+            f"({tbsim.CANVAS_PX} px, section 1.2)"
+        )
+    return diff.ConditionalUNet(config)
 
 
 def load_model(
@@ -973,8 +897,8 @@ def load_model(
     Parameters
     ----------
     path: str | Path
-        Checkpoint (``checkpoints/diffusion/topband_ema.pt`` or one saved
-        by :func:`train_model`).
+        Checkpoint (``checkpoints/diffusion/topband_ema.pt`` or a
+        ``best_ema.pt`` saved by :class:`TopBandDiffusion`).
     device: torch.device | str, optional
         Device of the network. Defaults to "cpu".
 
@@ -1003,6 +927,125 @@ def load_model(
     if not path.is_file():
         raise FileNotFoundError(f"No checkpoint at {path.as_posix()}")
     return diff.load_diffusion_model(path, device)
+
+
+def checkpoint_config(
+    config: dict[str, Any],
+    info: dict[str, Any],
+) -> dict[str, Any]:
+    """Settings to use with a loaded network.
+
+    The network keeps the settings it was trained with
+    (``NETWORK_KEYS``: grid, architecture, noise distribution and
+    scales; a checkpoint without ``nm_per_pixel`` is the article's
+    2 nm per pixel); the sampler settings (``SAMPLER_KEYS``) come from
+    ``config``. Settings of ``config`` that the checkpoint overrides
+    are printed.
+
+    Parameters
+    ----------
+    config: dict[str, Any]
+        The notebook's model settings.
+    info: dict[str, Any]
+        Checkpoint entries from :func:`load_model`.
+
+    Returns
+    -------
+    dict[str, Any]
+        The merged settings.
+
+    Raises
+    ------
+    ValueError
+        If the checkpoint's grid differs from the current model grid.
+
+    Examples
+    --------
+    >>> import topband_learning_helpers as tbl
+
+    >>> _, info = tbl.load_model("checkpoints/diffusion/topband_ema.pt")
+    >>> merged = tbl.checkpoint_config(
+    ...     dict(tbl.MODEL_DEFAULTS, sample_steps=32), info)
+    >>> merged["sample_steps"], merged["nm_per_pixel"]
+    (32, 2.0)
+
+    """
+
+    saved = dict(info["config"])
+    saved.setdefault("nm_per_pixel", tbsim.ARTICLE_NM_PER_PIXEL)
+    grid = (float(saved["nm_per_pixel"]), int(saved["resolution"]))
+    if grid != (tbsim.FRAME_NM_PER_PIXEL, tbsim.CANVAS_PX):
+        raise ValueError(
+            f"The checkpoint works at {grid[0]:g} nm/px on a {grid[1]} px "
+            f"canvas; set MODEL_NM_PER_PIXEL and CANVAS_PX (section 1.2) "
+            f"to these values, or train a new model."
+        )
+    changed = [
+        k for k in NETWORK_KEYS if k in config and config[k] != saved.get(k)
+    ]
+    if changed:
+        print(
+            "Using the checkpoint's values of " + ", ".join(changed)
+            + " (the network was trained with them)."
+        )
+    merged = dict(saved)
+    merged.update({k: config[k] for k in SAMPLER_KEYS if k in config})
+    return merged
+
+
+def lightning_precision(
+    dtype: torch.dtype | None,
+) -> Literal["bf16-mixed", "32-true"]:
+    """Lightning precision setting for an autocast type.
+
+    Parameters
+    ----------
+    dtype: torch.dtype | None
+        Autocast type from :func:`device_and_precision`.
+
+    Returns
+    -------
+    "bf16-mixed" | "32-true"
+        bfloat16 autocast (as in the article) or float32.
+
+    Examples
+    --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> tbl.lightning_precision(torch.bfloat16), tbl.lightning_precision(None)
+    ('bf16-mixed', '32-true')
+
+    """
+
+    return "bf16-mixed" if dtype == torch.bfloat16 else "32-true"
+
+
+def resume_checkpoint(run_dir: str | Path) -> str | None:
+    """The Lightning checkpoint to resume a training run from.
+
+    Parameters
+    ----------
+    run_dir: str | Path
+        Folder of the run.
+
+    Returns
+    -------
+    str | None
+        Path of ``last.ckpt`` if it exists, otherwise `None` (start a
+        new run).
+
+    Examples
+    --------
+    >>> import topband_learning_helpers as tbl
+
+    >>> tbl.resume_checkpoint("no_such_run") is None
+    True
+
+    """
+
+    last = Path(run_dir) / "last.ckpt"
+    return str(last) if last.is_file() else None
 
 
 def learning_rate(step: int, total: int, base: float, warmup: int) -> float:
@@ -1039,256 +1082,758 @@ def learning_rate(step: int, total: int, base: float, warmup: int) -> float:
     return base * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
-@torch.no_grad()
-def validation_loss(
-    model: torch.nn.Module,
-    loader: Any,
-    config: dict[str, Any],
-    device: torch.device,
-    dtype: torch.dtype | None = None,
-    seed: int = 904,
-) -> float:
-    """Mean EDM loss over a validation loader (fixed noise).
+class TopBandDiffusion(dl.Application):
+    """Deeplay application that trains the top-band network (EDM).
+
+    The article's recipe as a Lightning module run by ``dl.Trainer``:
+    the EDM loss on the hidden heights and the whole SDF
+    (``diff.loss_diffusion``), AdamW with linear warm-up and cosine
+    decay to 10 % (per step), and an exponential moving average (EMA)
+    of the weights with decay ``min(ema_decay, (step + 1) / (step +
+    10))``. Gradient clipping and bfloat16 autocast are set on the
+    trainer (``gradient_clip_val``, ``precision``). Each validation run
+    computes the EMA network's loss with fixed noise; during
+    ``trainer.fit`` it also records a row of ``training_history``,
+    measures the filter acceptance of ``probe_cases`` every
+    ``probe_every`` steps, saves the EMA weights with the lowest
+    validation loss as ``run_dir/best_ema.pt`` (the format of
+    :func:`load_model`) and the full state as ``run_dir/last.ckpt``
+    (resume with ``trainer.fit(..., ckpt_path=...)``). Validation runs
+    every ``validate_every`` steps, so ``steps`` should be a multiple of
+    it (article: 40,000 and 1,000). ``trainer.test`` gives the same loss
+    on test data.
 
     Parameters
     ----------
     model: torch.nn.Module
-        The network.
-    loader: Any
-        Yields (target, condition, truth) batches.
+        The network (``diff.ConditionalUNet``), new or loaded.
     config: dict[str, Any]
         Model settings.
-    device: torch.device
-        Device of the network.
-    dtype: torch.dtype | None, optional
-        Autocast type. Defaults to `None`.
-    seed: int, optional
-        Seed of the noise, the same at every validation. Defaults to 904.
-
-    Returns
-    -------
-    float
-        Mean loss over batches.
-
-    Examples
-    --------
-    >>> import torch
-    >>> import topband_simulation_helpers as tbsim
-    >>> import topband_learning_helpers as tbl
-
-    >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
-    >>> data = tbl.TopBandDataset(tbl.manifest_records(m, "test")[:2])
-    >>> loader = torch.utils.data.DataLoader(data, batch_size=2)
-    >>> model, info = tbl.load_model("checkpoints/diffusion/topband_ema.pt")
-    >>> loss = tbl.validation_loss(model, loader, info["config"],
-    ...                            torch.device("cpu"))
-    >>> 0 < loss < 1
-    True
-
-    """
-
-    generator = torch.Generator(device=device).manual_seed(seed)
-    losses = []
-    for target, condition, _ in loader:
-        target, condition = target.to(device), condition.to(device)
-        with _autocast(device, dtype):
-            losses.append(
-                float(
-                    diff.loss_diffusion(
-                        model, target, condition, config, generator
-                    )
-                )
-            )
-    return float(np.mean(losses)) if losses else float("nan")
-
-
-def train_model(
-    model: torch.nn.Module,
-    train_loader: Any,
-    val_loader: Any,
-    config: dict[str, Any],
-    settings: dict[str, Any],
-    out_dir: str | Path,
-    probe_cases: list[dict[str, Any]] | None = None,
-    filter_config: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Train the network as in the article and keep the best EMA.
-
-    AdamW (weight decay ``weight_decay``), linear warm-up and cosine
-    decay of the learning rate, gradient clipping, and an exponential
-    moving average of the weights (decay ``min(ema_decay, (step + 1) /
-    (step + 10))``). Every ``validate_every`` steps the EMA network's
-    validation loss is computed; the EMA weights with the lowest
-    validation loss are saved as ``best_ema.pt`` and the full state as
-    ``last.pt`` (training resumes from it). Every ``probe_every`` steps
-    the share of draws that pass the filter on ``probe_cases`` is
-    recorded.
-
-    Parameters
-    ----------
-    model: torch.nn.Module
-        The network (new or loaded).
-    train_loader: Any
-        Infinite or repeated loader of training batches.
-    val_loader: Any
-        Loader of validation batches.
-    config: dict[str, Any]
-        Model settings.
-    settings: dict[str, Any]
-        Training settings (see ``TRAINING_DEFAULTS``).
-    out_dir: str | Path
-        Folder for checkpoints and ``training_history.json``.
+    settings: dict[str, Any] | None, optional
+        Training settings. Defaults to `None` (``TRAINING_DEFAULTS``).
+    run_dir: str | Path | None, optional
+        Folder for checkpoints and ``training_history.json``. Defaults
+        to `None` (nothing is saved).
     probe_cases: list[dict[str, Any]] | None, optional
         Validation canvases for the acceptance probe. Defaults to `None`
         (no probe).
     filter_config: dict[str, Any] | None, optional
         Molecule-filter settings. Defaults to `None` (article).
+    optimizer: Any, optional
+        Deeplay optimizer. Defaults to `None` (``dl.AdamW`` with the
+        settings' learning rate and weight decay).
+    **kwargs: Any
+        Passed to ``dl.Application``.
 
-    Returns
-    -------
-    list[dict[str, Any]]
+    Attributes
+    ----------
+    model: torch.nn.Module
+        The trained network.
+    ema: torch.nn.Module
+        Its exponential moving average, used for validation and sampling.
+    model_config: dict[str, Any]
+        Model settings.
+    training_settings: dict[str, Any]
+        Training settings.
+    training_history: list[dict[str, Any]]
         One row per validation: step, training and validation loss,
         learning rate, minutes and (when probed) acceptance.
+    best_val_loss: float
+        Lowest validation loss so far.
+
+    Methods
+    -------
+    `forward(state, condition, sigma) -> torch.Tensor`
+        EDM denoiser output of the network.
+    `configure_optimizers() -> dict[str, Any]`
+        AdamW and the per-step learning-rate schedule.
+    `training_step(batch, batch_idx) -> torch.Tensor`
+        EDM loss of one batch.
+    `validation_step(batch, batch_idx) -> torch.Tensor`
+        EDM loss of the EMA network, fixed noise.
+    `test_step(batch, batch_idx) -> torch.Tensor`
+        The same on test data (``trainer.test``).
+    `on_train_start()`, `on_train_batch_end(...)`,
+    `on_validation_epoch_start()`, `on_validation_epoch_end()`,
+    `on_validation_end()`, `on_test_epoch_start()`,
+    `on_test_epoch_end()`, `on_save_checkpoint(checkpoint)`,
+    `on_load_checkpoint(checkpoint)`
+        Lightning hooks: noise seeds, EMA, history, checkpoints.
 
     Examples
     --------
-    >>> import tempfile
-    >>> import torch
+    >>> import deeplay as dl
+    >>> import deeptrack as dt
     >>> import topband_simulation_helpers as tbsim
     >>> import topband_learning_helpers as tbl
 
-    Two steps of a small network on the reference scenes:
+    Two training steps of a small network on CPU:
 
     >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
-    >>> data = tbl.TopBandDataset(tbl.manifest_records(m, "test")[:2])
-    >>> loader = torch.utils.data.DataLoader(data, batch_size=2)
-    >>> cfg = dict(tbl.MODEL_DEFAULTS, base_channels=8)
-    >>> settings = dict(tbl.TRAINING_DEFAULTS, steps=2, validate_every=2,
-    ...                 warmup_steps=1)
-    >>> history = tbl.train_model(tbl.build_model(cfg), loader, loader,
-    ...                           cfg, settings, tempfile.mkdtemp())
+    >>> source = dt.sources.Source(samples=tbl.manifest_records(m, "test"))
+    >>> data = dt.pytorch.Dataset(tbl.build_pipeline(source), inputs=source)
+    >>> loader = dl.DataLoader(data, batch_size=2)
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> settings = dict(tbl.TRAINING_DEFAULTS, steps=2, validate_every=2)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config,
+    ...                            settings).create()
+    >>> trainer = dl.Trainer(max_steps=2, val_check_interval=2,
+    ...                      check_val_every_n_epoch=None,
+    ...                      limit_val_batches=1, accelerator="cpu",
+    ...                      logger=False, enable_checkpointing=False,
+    ...                      enable_progress_bar=False,
+    ...                      enable_model_summary=False)
+    >>> trainer.fit(app, loader, loader)  # doctest: +ELLIPSIS
     step 2: ...
-    >>> history[-1]["step"]
-    2
+    >>> len(app.training_history), int(app.global_step)
+    (1, 2)
 
     """
 
-    device, dtype = device_and_precision()
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    model = model.to(device)
-    ema = copy.deepcopy(model).eval().requires_grad_(False)
-    optimiser = torch.optim.AdamW(
-        model.parameters(),
-        lr=settings["learning_rate"],
-        weight_decay=settings["weight_decay"],
-    )
-    start, best, history = 0, float("inf"), []
-    last = out / "last.pt"
-    if last.exists():
-        state = torch.load(last, map_location=device, weights_only=False)
-        model.load_state_dict(state["model"])
-        ema.load_state_dict(state["ema"])
-        optimiser.load_state_dict(state["optimizer"])
-        start, best = int(state["step"]), float(state["best"])
-        history = json.loads((out / "training_history.json").read_text())
-        print("Resumed at step", start)
-    torch.manual_seed(config["seed"] + start)
-    generator = torch.Generator(device=device).manual_seed(
-        config["seed"] + 17 + start
-    )
-    batches = iter(())
-    started, running = time.time(), []
-    for step in range(start + 1, int(settings["steps"]) + 1):
-        try:
-            target, condition, _ = next(batches)
-        except StopIteration:
-            batches = iter(train_loader)
-            target, condition, _ = next(batches)
-        target, condition = target.to(device), condition.to(device)
-        model.train()
-        for group in optimiser.param_groups:
-            group["lr"] = learning_rate(
-                step,
-                settings["steps"],
-                settings["learning_rate"],
-                settings["warmup_steps"],
-            )
-        with _autocast(device, dtype):
-            loss = diff.loss_diffusion(
-                model, target, condition, config, generator
-            )
-        optimiser.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(), settings["grad_clip"]
+    model: torch.nn.Module
+    ema: torch.nn.Module
+    model_config: dict[str, Any]
+    training_settings: dict[str, Any]
+    training_history: list[dict[str, Any]]
+    best_val_loss: float
+
+    def __init__(
+        self: TopBandDiffusion,
+        model: torch.nn.Module,
+        config: dict[str, Any],
+        settings: dict[str, Any] | None = None,
+        run_dir: str | Path | None = None,
+        probe_cases: list[dict[str, Any]] | None = None,
+        filter_config: dict[str, Any] | None = None,
+        optimizer: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        """Set up the application.
+
+        Parameters
+        ----------
+        model: torch.nn.Module
+            The network.
+        config: dict[str, Any]
+            Model settings.
+        settings: dict[str, Any] | None, optional
+            Training settings. Defaults to `None`.
+        run_dir: str | Path | None, optional
+            Output folder. Defaults to `None`.
+        probe_cases: list[dict[str, Any]] | None, optional
+            Canvases of the acceptance probe. Defaults to `None`.
+        filter_config: dict[str, Any] | None, optional
+            Molecule-filter settings. Defaults to `None`.
+        optimizer: Any, optional
+            Deeplay optimizer. Defaults to `None` (AdamW).
+        **kwargs: Any
+            Passed to ``dl.Application``.
+
+        """
+
+        settings = dict(TRAINING_DEFAULTS if settings is None else settings)
+        super().__init__(
+            optimizer=optimizer
+            or dl.AdamW(
+                lr=float(settings["learning_rate"]),
+                weight_decay=float(settings["weight_decay"]),
+            ),
+            **kwargs,
         )
-        optimiser.step()
-        decay = min(settings["ema_decay"], (step + 1) / (step + 10))
+        self.model = model
+        self.ema = copy.deepcopy(model).eval().requires_grad_(False)
+        self.model_config = dict(config)
+        self.training_settings = settings
+        self.run_dir = None if run_dir is None else Path(run_dir)
+        self.probe_cases = probe_cases
+        self.filter_config = filter_config
+        self.training_history = []
+        self.best_val_loss = float("inf")
+        self._running: list[float] = []
+        self._val_losses: list[float] = []
+        self._started = time.time()
+        self._generator: torch.Generator | None = None
+        self._val_generator: torch.Generator | None = None
+        if int(settings["steps"]) % int(settings["validate_every"]):
+            print(
+                "Note: steps is not a multiple of validate_every; the last "
+                "steps after the final validation are not validated."
+            )
+
+    def forward(
+        self: TopBandDiffusion,
+        state: torch.Tensor,
+        condition: torch.Tensor,
+        sigma: torch.Tensor,
+    ) -> torch.Tensor:
+        """EDM denoiser output of the network.
+
+        Parameters
+        ----------
+        state: torch.Tensor
+            Noisy state ``(B, 2, S, S)``.
+        condition: torch.Tensor
+            Condition ``(B, 4, S, S)``.
+        sigma: torch.Tensor
+            Noise level per sample ``(B,)``.
+
+        Returns
+        -------
+        torch.Tensor
+            The denoised state ``(B, 2, S, S)``.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> x = torch.zeros(1, 2, 192, 192)
+        >>> tuple(app(x, torch.ones(1, 4, 192, 192), torch.ones(1)).shape)
+        (1, 2, 192, 192)
+
+        """
+
+        return diff.edm_denoise(
+            self.model, state, condition, sigma, self.model_config
+        )
+
+    def configure_optimizers(self: TopBandDiffusion) -> dict[str, Any]:
+        """AdamW on the network and the per-step learning-rate schedule.
+
+        Returns
+        -------
+        dict[str, Any]
+            Lightning's ``optimizer`` and ``lr_scheduler`` entries; the
+            first step uses the warm-up rate of step 1.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> optim = app.configure_optimizers()
+        >>> group = optim["optimizer"].param_groups[0]
+        >>> type(optim["optimizer"]).__name__, round(group["lr"], 12)
+        ('AdamW', 4e-07)
+
+        """
+
+        optimizer = self.create_optimizer_with_params(
+            self.optimizer, self.model.parameters()
+        )
+        s = self.training_settings
+        total, base = int(s["steps"]), float(s["learning_rate"])
+        warmup = int(s["warmup_steps"])
+        schedule = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lambda k: learning_rate(k + 1, total, base, warmup) / base,
+        )
+        return dict(
+            optimizer=optimizer,
+            lr_scheduler=dict(scheduler=schedule, interval="step"),
+        )
+
+    def on_train_start(self: TopBandDiffusion) -> None:
+        """Seed the training noise (resumed runs continue the seeds).
+
+        Returns
+        -------
+        None
+            The noise generator is set.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> app.on_train_start()
+        >>> app._generator.initial_seed()
+        260935
+
+        """
+
+        step = int(self.global_step)
+        torch.manual_seed(int(self.model_config["seed"]) + step)
+        self._generator = torch.Generator(device=self.device).manual_seed(
+            int(self.model_config["seed"]) + 17 + step
+        )
+        self._started, self._running = time.time(), []
+
+    def training_step(
+        self: TopBandDiffusion,
+        batch: tuple[torch.Tensor, ...],
+        batch_idx: int,
+    ) -> torch.Tensor:
+        """EDM loss of one batch.
+
+        Parameters
+        ----------
+        batch: tuple[torch.Tensor, ...]
+            Target, condition and true mask.
+        batch_idx: int
+            Index of the batch.
+
+        Returns
+        -------
+        torch.Tensor
+            The loss.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+    >>> batch = (torch.zeros(2, 2, 192, 192), torch.ones(2, 4, 192, 192),
+    ...          torch.zeros(2, 1, 192, 192))
+
+        >>> app.on_train_start()
+        >>> float(app.training_step(batch, 0).detach()) > 0
+        True
+
+        """
+
+        target, condition, _ = batch
+        loss = diff.loss_diffusion(
+            self.model, target, condition, self.model_config, self._generator
+        )
+        self._running.append(float(loss.detach()))
+        self.log(
+            "train_loss", loss, on_step=True, prog_bar=True,
+            batch_size=len(target),
+        )
+        return loss
+
+    def on_train_batch_end(
+        self: TopBandDiffusion,
+        outputs: Any,
+        batch: Any,
+        batch_idx: int,
+    ) -> None:
+        """Update the EMA after each optimizer step.
+
+        Parameters
+        ----------
+        outputs: Any
+            Output of ``training_step``.
+        batch: Any
+            The batch.
+        batch_idx: int
+            Index of the batch.
+
+        Returns
+        -------
+        None
+            The EMA weights move towards the network's.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        At step 0 the EMA moves 90 % of the way (decay 0.1):
+
+        >>> with torch.no_grad():
+        ...     for p in app.model.parameters():
+        ...         _ = p.add_(1.0)
+        >>> app.on_train_batch_end(None, None, 0)
+        >>> a, b = next(app.model.parameters()), next(app.ema.parameters())
+        >>> round(float((a - b).detach().abs().max()), 3)
+        0.1
+
+        """
+
+        step = int(self.global_step)
+        decay = min(
+            float(self.training_settings["ema_decay"]),
+            (step + 1) / (step + 10),
+        )
         with torch.no_grad():
-            for a, b in zip(ema.parameters(), model.parameters()):
+            for a, b in zip(self.ema.parameters(), self.model.parameters()):
                 a.lerp_(b, 1 - decay)
-        running.append(float(loss.detach()))
-        if step % settings["validate_every"] and step != settings["steps"]:
-            continue
+
+    def on_validation_epoch_start(self: TopBandDiffusion) -> None:
+        """Use the same validation noise every time.
+
+        Returns
+        -------
+        None
+            The validation noise generator is reset.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> app.on_validation_epoch_start()
+        >>> app._val_generator.initial_seed()
+        904
+
+        """
+
+        self._val_generator = torch.Generator(device=self.device).manual_seed(
+            904
+        )
+        self._val_losses = []
+
+    def validation_step(
+        self: TopBandDiffusion,
+        batch: tuple[torch.Tensor, ...],
+        batch_idx: int,
+    ) -> torch.Tensor:
+        """EDM loss of the EMA network on one batch (fixed noise).
+
+        Parameters
+        ----------
+        batch: tuple[torch.Tensor, ...]
+            Target, condition and true mask.
+        batch_idx: int
+            Index of the batch.
+
+        Returns
+        -------
+        torch.Tensor
+            The loss.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+    >>> batch = (torch.zeros(2, 2, 192, 192), torch.ones(2, 4, 192, 192),
+    ...          torch.zeros(2, 1, 192, 192))
+
+        >>> app.on_validation_epoch_start()
+        >>> with torch.no_grad():
+        ...     loss = app.validation_step(batch, 0)
+        >>> float(loss) > 0, len(app._val_losses)
+        (True, 1)
+
+        """
+
+        target, condition, _ = batch
+        loss = diff.loss_diffusion(
+            self.ema, target, condition, self.model_config,
+            self._val_generator,
+        )
+        self._val_losses.append(float(loss))
+        return loss
+
+    def on_validation_epoch_end(self: TopBandDiffusion) -> None:
+        """Log the validation loss; while fitting, record and save.
+
+        Returns
+        -------
+        None
+            ``val_loss`` is logged; during ``trainer.fit`` a history row
+            is added and ``best_ema.pt`` and the history are saved.
+
+        Examples
+        --------
+    >>> import deeplay as dl
+    >>> import deeptrack as dt
+    >>> import topband_simulation_helpers as tbsim
+    >>> import topband_learning_helpers as tbl
+
+    >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
+    >>> source = dt.sources.Source(samples=tbl.manifest_records(m, "test"))
+    >>> data = dt.pytorch.Dataset(tbl.build_pipeline(source), inputs=source)
+    >>> loader = dl.DataLoader(data, batch_size=4)
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+    >>> trainer = dl.Trainer(accelerator="cpu", logger=False,
+    ...                      enable_progress_bar=False,
+    ...                      enable_model_summary=False)
+
+        >>> result = trainer.validate(app, loader, verbose=False)
+        >>> result[0]["val_loss"] > 0, app.training_history
+        (True, [])
+
+        """
+
+        loss = (
+            float(np.mean(self._val_losses)) if self._val_losses else math.nan
+        )
+        self.log("val_loss", loss, prog_bar=True)
+        if self.trainer.sanity_checking or self.trainer.state.fn != "fit":
+            return
+        s, step = self.training_settings, int(self.global_step)
         row = dict(
             step=step,
-            train_loss=float(np.mean(running)),
-            validation_loss=validation_loss(
-                ema, val_loader, config, device, dtype
-            ),
+            train_loss=float(np.mean(self._running)) if self._running
+            else math.nan,
+            validation_loss=loss,
             lr=learning_rate(
-                step,
-                settings["steps"],
-                settings["learning_rate"],
-                settings["warmup_steps"],
+                step, s["steps"], s["learning_rate"], s["warmup_steps"]
             ),
-            minutes=round((time.time() - started) / 60, 2),
+            minutes=round((time.time() - self._started) / 60, 2),
         )
-        running = []
-        if probe_cases and (
-            step % settings["probe_every"] == 0 or step == settings["steps"]
+        self._running = []
+        if self.probe_cases and (
+            step % s["probe_every"] == 0 or step == s["steps"]
         ):
             table = acceptance_table(
-                ema,
-                probe_cases,
-                config,
-                settings["probe_draws"],
-                filter_config,
+                self.ema,
+                self.probe_cases,
+                self.model_config,
+                s["probe_draws"],
+                self.filter_config,
                 seed=5000,
             )
             row["probe_acceptance"] = float(
                 table.accepted.sum() / table.drawn.sum()
             )
-        history.append(row)
+        self.training_history.append(row)
         print(
             f"step {step}: "
             + ", ".join(f"{k} {v:.4g}" for k, v in row.items() if k != "step")
         )
-        payload = dict(
-            ema=ema.state_dict(),
-            config=config,
-            step=step,
-            val_loss=row["validation_loss"],
-            mode="diffusion",
-            protocol=dict(settings=settings),
+        if self.run_dir is None:
+            return
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        if loss < self.best_val_loss:
+            self.best_val_loss = loss
+            torch.save(
+                dict(
+                    ema=self.ema.state_dict(),
+                    config=self.model_config,
+                    step=step,
+                    val_loss=loss,
+                    mode="diffusion",
+                    protocol=dict(settings=s),
+                ),
+                self.run_dir / "best_ema.pt",
+            )
+        (self.run_dir / "training_history.json").write_text(
+            json.dumps(self.training_history, indent=1)
         )
-        if row["validation_loss"] < best:
-            best = row["validation_loss"]
-            torch.save(payload, out / "best_ema.pt")
-        torch.save(
-            dict(
-                payload,
-                model=model.state_dict(),
-                optimizer=optimiser.state_dict(),
-                best=best,
-            ),
-            last,
+
+    def on_test_epoch_start(self: TopBandDiffusion) -> None:
+        """Use the validation noise for the test loss too.
+
+        Returns
+        -------
+        None
+            The noise generator is reset.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> app.on_test_epoch_start()
+        >>> app._val_generator.initial_seed()
+        904
+
+        """
+
+        self.on_validation_epoch_start()
+
+    def test_step(
+        self: TopBandDiffusion,
+        batch: tuple[torch.Tensor, ...],
+        batch_idx: int,
+    ) -> torch.Tensor:
+        """EDM loss of the EMA network on one test batch (fixed noise).
+
+        Parameters
+        ----------
+        batch: tuple[torch.Tensor, ...]
+            Target, condition and true mask.
+        batch_idx: int
+            Index of the batch.
+
+        Returns
+        -------
+        torch.Tensor
+            The loss.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+    >>> batch = (torch.zeros(2, 2, 192, 192), torch.ones(2, 4, 192, 192),
+    ...          torch.zeros(2, 1, 192, 192))
+
+        >>> app.on_test_epoch_start()
+        >>> with torch.no_grad():
+        ...     loss = app.test_step(batch, 0)
+        >>> float(loss) > 0
+        True
+
+        """
+
+        return self.validation_step(batch, batch_idx)
+
+    def on_test_epoch_end(self: TopBandDiffusion) -> None:
+        """Log the mean test loss.
+
+        Returns
+        -------
+        None
+            ``test_loss`` is logged.
+
+        Examples
+        --------
+    >>> import deeplay as dl
+    >>> import deeptrack as dt
+    >>> import topband_simulation_helpers as tbsim
+    >>> import topband_learning_helpers as tbl
+
+    >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
+    >>> source = dt.sources.Source(samples=tbl.manifest_records(m, "test"))
+    >>> data = dt.pytorch.Dataset(tbl.build_pipeline(source), inputs=source)
+    >>> loader = dl.DataLoader(data, batch_size=4)
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+    >>> trainer = dl.Trainer(accelerator="cpu", logger=False,
+    ...                      enable_progress_bar=False,
+    ...                      enable_model_summary=False)
+
+        >>> trainer.test(app, loader, verbose=False)[0]["test_loss"] > 0
+        True
+
+        """
+
+        loss = (
+            float(np.mean(self._val_losses)) if self._val_losses else math.nan
         )
-        (out / "training_history.json").write_text(
-            json.dumps(history, indent=1)
+        self.log("test_loss", loss)
+
+    def on_validation_end(self: TopBandDiffusion) -> None:
+        """Save the full state after each validation while fitting.
+
+        Returns
+        -------
+        None
+            ``run_dir/last.ckpt`` is written during ``trainer.fit``.
+
+        Examples
+        --------
+    >>> import deeplay as dl
+    >>> import deeptrack as dt
+    >>> import topband_simulation_helpers as tbsim
+    >>> import topband_learning_helpers as tbl
+
+    >>> m = tbsim.load_manifest("assets/reference-scenes/manifest.csv")
+    >>> source = dt.sources.Source(samples=tbl.manifest_records(m, "test"))
+    >>> data = dt.pytorch.Dataset(tbl.build_pipeline(source), inputs=source)
+    >>> loader = dl.DataLoader(data, batch_size=4)
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+    >>> trainer = dl.Trainer(accelerator="cpu", logger=False,
+    ...                      enable_progress_bar=False,
+    ...                      enable_model_summary=False)
+
+        Outside ``trainer.fit`` nothing is saved:
+
+        >>> app.run_dir = None
+        >>> _ = trainer.validate(app, loader, verbose=False)
+        >>> app.on_validation_end()
+
+        """
+
+        if (
+            self.run_dir is not None
+            and not self.trainer.sanity_checking
+            and self.trainer.state.fn == "fit"
+        ):
+            self.trainer.save_checkpoint(self.run_dir / "last.ckpt")
+
+    def on_save_checkpoint(
+        self: TopBandDiffusion, checkpoint: dict[str, Any]
+    ) -> None:
+        """Store the history and the best loss with the checkpoint.
+
+        Parameters
+        ----------
+        checkpoint: dict[str, Any]
+            Lightning's checkpoint dictionary.
+
+        Returns
+        -------
+        None
+            ``checkpoint["topband"]`` holds the history and best loss.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> checkpoint = {}
+        >>> app.on_save_checkpoint(checkpoint)
+        >>> sorted(checkpoint["topband"])
+        ['best', 'history']
+
+        """
+
+        checkpoint["topband"] = dict(
+            history=self.training_history, best=self.best_val_loss
         )
-    return history
+
+    def on_load_checkpoint(
+        self: TopBandDiffusion, checkpoint: dict[str, Any]
+    ) -> None:
+        """Restore the history and the best loss when resuming.
+
+        Parameters
+        ----------
+        checkpoint: dict[str, Any]
+            Lightning's checkpoint dictionary.
+
+        Returns
+        -------
+        None
+            The history and best loss are restored.
+
+        Examples
+        --------
+    >>> import torch
+    >>> import topband_learning_helpers as tbl
+
+    >>> config = dict(tbl.MODEL_DEFAULTS, base_channels=8)
+    >>> app = tbl.TopBandDiffusion(tbl.build_model(config), config).create()
+
+        >>> app.on_load_checkpoint(dict(
+        ...     topband=dict(history=[dict(step=1000)], best=0.03),
+        ...     global_step=1000))
+        Resumed at step 1000
+        >>> app.best_val_loss, len(app.training_history)
+        (0.03, 1)
+
+        """
+
+        state = checkpoint.get("topband", {})
+        self.training_history = list(state.get("history", []))
+        self.best_val_loss = float(state.get("best", float("inf")))
+        print("Resumed at step", checkpoint.get("global_step"))
 
 
 @_default_style
@@ -1352,9 +1897,9 @@ def plot_history(
     return fig
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Sampling
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 @torch.no_grad()
@@ -1520,7 +2065,7 @@ def draw_until_accepted(
 
     def stack(arrays: list[np.ndarray], dtype: Any) -> np.ndarray:
         if not arrays:
-            return np.zeros((0, S, S), dtype)
+            return np.zeros((0, tbsim.CANVAS_PX, tbsim.CANVAS_PX), dtype)
         return np.stack(arrays).astype(dtype)
 
     return dict(
@@ -1639,7 +2184,7 @@ def plot_preview(
 
     n = min(n_show, len(masks))
     fig, axes = plt.subplots(1, n + 2, figsize=(2.6 * (n + 2), 3))
-    extent = (0, S * PX) * 2
+    extent = (0, tbsim.CANVAS_PX * tbsim.FRAME_NM_PER_PIXEL) * 2
     band = np.where(case["observed"], case["height_nm"], np.nan)
     axes[0].imshow(
         band,
@@ -1673,9 +2218,9 @@ def plot_preview(
     return fig
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Real data
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def find_grains(
@@ -1923,9 +2468,9 @@ def plot_grains(scan: dict[str, Any]) -> plt.Figure:
     return fig
 
 
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 # Contour lengths with TopoStats
-# ────────────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------------
 
 
 def measure_contours(
@@ -1996,7 +2541,11 @@ def measure_contours(
         images[f"draw {k}"] = height
         anchors[f"draw {k}"] = mask
     traced = seg.trace_images(
-        images, PX, config, padding_px=40, background_nm=bg
+        images,
+        tbsim.FRAME_NM_PER_PIXEL,
+        config,
+        padding_px=40,
+        background_nm=bg,
     )
     rows = []
     for name in images:
@@ -2054,7 +2603,8 @@ def plot_augmentations(
     -------
     plt.Figure
         Panel 1: the real molecule with the band edge; then one panel per
-        accepted configuration (heights in nm).
+        accepted configuration (heights in nm). Beyond the scan edge
+        every panel shows the canvas's ``display_nm`` background.
 
     Examples
     --------
@@ -2075,13 +2625,17 @@ def plot_augmentations(
     fig, axes = plt.subplots(
         rows, columns, figsize=(2.8 * columns, 2.9 * rows), squeeze=False
     )
-    extent = (0, S * PX) * 2
+    extent = (0, tbsim.CANVAS_PX * tbsim.FRAME_NM_PER_PIXEL) * 2
     contours = (
         dict(zip(table.image, table.contour_nm)) if table is not None else {}
     )
-    band_edge = (S - case["band_rows"]) * PX
-    images = [("real", case["height_nm"])] + [
-        (f"draw {k + 1}", h) for k, h in enumerate(result["heights_nm"])
+    band_edge = (
+        (tbsim.CANVAS_PX - case["band_rows"]) * tbsim.FRAME_NM_PER_PIXEL
+    )
+    display = case.get("display_nm", case["height_nm"])
+    images = [("real", display)] + [
+        (f"draw {k + 1}", np.where(case["inscene"], h, display))
+        for k, h in enumerate(result["heights_nm"])
     ]
     for ax, (name, image) in zip(axes.flat, images):
         ax.imshow(
@@ -2150,7 +2704,7 @@ def plot_contour_lengths(
     ...     status=["measured"] * 3))
     >>> fig = tbl.plot_contour_lengths(table)
     >>> fig.axes[0].get_title()
-    '1 of 2 augmentations within ±100 nm of the real molecule (770 nm)'
+    '1 of 2 augmentations within +/-100 nm of the real molecule (770 nm)'
 
     """
 
@@ -2170,7 +2724,7 @@ def plot_contour_lengths(
         tolerance_nm,
         color="#087e9a",
         alpha=0.12,
-        label=f"±{tolerance_nm:.0f} nm",
+        label=f"+/-{tolerance_nm:.0f} nm",
     )
     ax.axhline(
         0,
@@ -2209,7 +2763,7 @@ def plot_contour_lengths(
     ax.set_ylabel("Difference from the real molecule (nm)")
     ax.set_title(
         f"{int(within.sum())} of {len(draws)} augmentations "
-        f"within ±{tolerance_nm:.0f} nm of the real molecule "
+        f"within +/-{tolerance_nm:.0f} nm of the real molecule "
         f"({real:.0f} nm)",
         fontsize=11,
     )
